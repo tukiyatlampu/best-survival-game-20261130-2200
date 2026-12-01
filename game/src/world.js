@@ -1,664 +1,284 @@
+// EMBERVALE — world state: generation, clock, nodes, structures, threat.
+// Fresh rewrite from the design spec. No code is reused from the old file.
+
 import {
-  WORLD_W,
-  WORLD_H,
-  TILE,
-  TILE_KINDS,
-  NODE_KINDS,
-  DAY_LENGTH_S,
-  WIN_DAYS,
-  TUNING,
-  WEATHERS,
+  TILE, WORLD_COLS, WORLD_ROWS, DAY_SECONDS, TOTAL_NIGHTS,
+  REGROW_SECONDS, NODE_MIX, NODE_MAX_HP, FIRE_LIGHT_RADIUS,
 } from './config.js';
-import { mulberry32, rngRange, rngInt, rngPick } from './random.js';
+import { createRng, randRange } from './random.js';
 
-const NODE_RULES = {
-  pine: { count: 46, hp: 4, yielded: 'wood', amount: 3 },
-  boulder: { count: 18, hp: 6, yielded: 'stone', amount: 3 },
-  berry: { count: 16, hp: 2, yielded: 'berry', amount: 3 },
-  flax: { count: 18, hp: 2, yielded: 'fiber', amount: 3 },
-};
-
-const RESOURCE_NAMES = [
-  'wood', 'stone', 'berry', 'fiber', 'flint', 'meat', 'pelt',
-];
-
-const NODE_DISTANCE = 70;
-const CAMP_DISTANCE = 120;
-const NODE_RESPAWN_S = 45;
-const STRUCTURE_RADIUS = 26;
-const STRUCTURE_DISTANCE = 60;
-const EPSILON = 1e-8;
-
-const NIGHT_START = clamp(TUNING.nightStart ?? 0.66, 0, 1);
-const NIGHT_END = clamp(TUNING.nightEnd ?? 0.97, NIGHT_START, 1);
-const DUSK_END = Math.min(NIGHT_START + 0.06, NIGHT_END);
-
-export const THREAT_NAMES = ['CALM', 'WARY', 'HUNTED', 'BESIEGED'];
-
-function clamp(value, min, max) {
-  return Math.max(min, Math.min(max, value));
-}
-
-function distanceSquared(ax, ay, bx, by) {
-  const dx = ax - bx;
-  const dy = ay - by;
-  return dx * dx + dy * dy;
-}
-
-function smoothStep(value) {
-  const t = clamp(value, 0, 1);
-  return t * t * (3 - 2 * t);
-}
-
-export function createWorld(seed) {
-  const world = {
-    seed,
-    rng: mulberry32(seed),
-    cols: WORLD_W / TILE,
-    rows: WORLD_H / TILE,
-    tiles: new Uint8Array((WORLD_W / TILE) * (WORLD_H / TILE)),
-    nodes: [],
-    structures: [],
-    creatures: [],
-    player: null,
-    day: 1,
-    timeOfDay: 0.08,
-    phase: 'day',
-    weather: 'clear',
-    weatherT: 0,
-    log: [],
-    stats: {
-      gathered: {
-        wood: 0,
-        stone: 0,
-        berry: 0,
-        fiber: 0,
-        flint: 0,
-        meat: 0,
-        pelt: 0,
-      },
-      crafted: 0,
-      built: 0,
-      kills: 0,
-      eaten: 0,
-      nightsSurvived: 0,
-      damageTaken: 0,
-      wolvesDrivenOff: 0,
-    },
-    objectives: [
-      { id: 'gather-wood', text: 'Gather 10 wood', done: false, have: 0, need: 10 },
-      { id: 'build-fire', text: 'Build a warden fire before night 1', done: false, have: 0, need: 1 },
-      { id: 'craft-axe', text: 'Craft any tool', done: false, have: 0, need: 1 },
-      { id: 'survive-night', text: 'Survive night 1', done: false, have: 0, need: 1 },
-      { id: 'gather-total', text: 'Gather 30 resources', done: false, have: 0, need: 30 },
-      { id: 'survive-seven', text: 'Survive 7 nights', done: false, have: 0, need: 7 },
-    ],
-    banners: [],
-    floaters: [],
-    drops: [],
-    over: false,
-    won: false,
-    deathCause: '',
-    elapsed: 0,
-    camp: { x: WORLD_W / 2, y: WORLD_H / 2 },
-  };
-
-  world.tiles.fill(TILE_KINDS.GRASS);
-  generateTerrain(world);
-  generateNodes(world);
-  return world;
-}
-
-function paintEllipse(world, cx, cy, rx, ry, kind, keepBlocked = false) {
-  const minCol = Math.max(0, Math.floor(cx - rx));
-  const maxCol = Math.min(world.cols - 1, Math.ceil(cx + rx));
-  const minRow = Math.max(0, Math.floor(cy - ry));
-  const maxRow = Math.min(world.rows - 1, Math.ceil(cy + ry));
-
-  for (let row = minRow; row <= maxRow; row += 1) {
-    for (let col = minCol; col <= maxCol; col += 1) {
-      const dx = (col + 0.5 - cx) / rx;
-      const dy = (row + 0.5 - cy) / ry;
-      if (dx * dx + dy * dy > 1) {
-        continue;
-      }
-
-      const index = row * world.cols + col;
-      const old = world.tiles[index];
-      if (keepBlocked && (old === TILE_KINDS.WATER || old === TILE_KINDS.ROCK)) {
-        continue;
-      }
-
-      const campDistance = distanceSquared(
-        (col + 0.5) * TILE,
-        (row + 0.5) * TILE,
-        world.camp.x,
-        world.camp.y,
-      );
-      if (kind === TILE_KINDS.ROCK && campDistance < (4 * TILE) ** 2) {
-        continue;
-      }
-
-      world.tiles[index] = kind;
-    }
-  }
-}
-
-function generateTerrain(world) {
-  const rng = world.rng;
-  const campCol = world.camp.x / TILE;
-  const campRow = world.camp.y / TILE;
-  const pondRX = rngInt(rng, 4, 6);
-  const pondRY = rngInt(rng, 4, 6);
-  const pondSites = [];
-  const pondCampGap = Math.max(pondRX, pondRY) + 5;
-
-  for (let row = pondRY + 1; row < world.rows - pondRY - 1; row += 1) {
-    for (let col = pondRX + 1; col < world.cols - pondRX - 1; col += 1) {
-      const x = col + 0.5;
-      const y = row + 0.5;
-      if (distanceSquared(x, y, campCol, campRow) >= pondCampGap ** 2) {
-        pondSites.push({ x, y });
-      }
-    }
-  }
-
-  if (pondSites.length === 0) {
-    throw new RangeError('World is too small for a pond away from camp.');
-  }
-
-  const pond = rngPick(rng, pondSites);
-  paintEllipse(world, pond.x, pond.y, pondRX, pondRY, TILE_KINDS.WATER);
-
-  const ridgeX = world.cols - pond.x;
-  const ridgeY = world.rows - pond.y;
-  const ridgeAngle = rngPick(rng, [0, Math.PI / 4, Math.PI / 2, -Math.PI / 4]);
-  const ridgeLength = rngInt(rng, 9, 14);
-  const ridgeDX = Math.cos(ridgeAngle);
-  const ridgeDY = Math.sin(ridgeAngle);
-
-  for (let step = -ridgeLength / 2; step <= ridgeLength / 2; step += 0.5) {
-    const radius = rngRange(rng, 0.8, 1.4);
-    paintEllipse(
-      world,
-      ridgeX + ridgeDX * step,
-      ridgeY + ridgeDY * step,
-      radius,
-      radius,
-      TILE_KINDS.ROCK,
-      true,
-    );
-  }
-
-  for (let patch = 0; patch < 5; patch += 1) {
-    const radius = rngInt(rng, 3, 5);
-    let forestX = campCol;
-    let forestY = campRow;
-
-    for (let attempt = 0; attempt < 48; attempt += 1) {
-      const x = rngRange(rng, radius, world.cols - radius);
-      const y = rngRange(rng, radius, world.rows - radius);
-      if (!tileBlocked(world, x * TILE, y * TILE)) {
-        forestX = x;
-        forestY = y;
-        break;
-      }
-    }
-
-    paintEllipse(
-      world, forestX, forestY, radius, radius, TILE_KINDS.FOREST, true,
-    );
-  }
-
-  paintEllipse(world, campCol, campRow, 3, 3, TILE_KINDS.CLEARING);
-}
-
-function chooseNodeSites(world, count) {
-  const candidates = [];
-
-  for (let row = 0; row < world.rows; row += 1) {
-    for (let col = 0; col < world.cols; col += 1) {
-      const x = (col + 0.5) * TILE;
-      const y = (row + 0.5) * TILE;
-      if (x < 24 || y < 24 || x > WORLD_W - 24 || y > WORLD_H - 24) {
-        continue;
-      }
-      if (tileBlocked(world, x, y)) {
-        continue;
-      }
-      if (distanceSquared(x, y, world.camp.x, world.camp.y) < CAMP_DISTANCE ** 2) {
-        continue;
-      }
-      candidates.push({ x, y });
-    }
-  }
-
-  for (let attempt = 0; attempt < 32; attempt += 1) {
-    for (let index = candidates.length - 1; index > 0; index -= 1) {
-      const other = rngInt(world.rng, 0, index);
-      const saved = candidates[index];
-      candidates[index] = candidates[other];
-      candidates[other] = saved;
-    }
-
-    const sites = [];
-    for (const candidate of candidates) {
-      const separated = sites.every((site) => distanceSquared(
-        candidate.x, candidate.y, site.x, site.y,
-      ) >= NODE_DISTANCE ** 2);
-
-      if (separated) {
-        sites.push(candidate);
-        if (sites.length === count) {
-          return sites;
-        }
-      }
-    }
-  }
-
-  throw new RangeError(`World cannot place ${count} nodes with the required spacing.`);
-}
-
-function generateNodes(world) {
-  const count = Object.values(NODE_RULES).reduce((sum, rule) => sum + rule.count, 0);
-  const sites = chooseNodeSites(world, count);
-  let index = 0;
-
-  for (const [kind, rule] of Object.entries(NODE_RULES)) {
-    const definition = NODE_KINDS[kind] ?? NODE_KINDS[kind.toUpperCase()] ?? {};
-    const configuredHp = definition.maxHp ?? definition.hp;
-    const maxHp = Number.isFinite(configuredHp) && configuredHp > 0
-      ? configuredHp
-      : rule.hp;
-
-    for (let number = 0; number < rule.count; number += 1) {
-      const site = sites[index];
-      world.nodes.push({
-        id: index + 1,
-        kind,
-        x: site.x,
-        y: site.y,
-        hp: maxHp,
-        maxHp,
-        alive: true,
-      });
-      index += 1;
-    }
-  }
-}
-
-export function tileAt(world, px, py) {
-  if (!Number.isFinite(px) || !Number.isFinite(py)) {
-    return TILE_KINDS.WATER;
-  }
-  if (px < 0 || py < 0 || px >= WORLD_W || py >= WORLD_H) {
-    return TILE_KINDS.WATER;
-  }
-  const col = Math.floor(px / TILE);
-  const row = Math.floor(py / TILE);
-  return world.tiles[row * world.cols + col];
-}
-
-export function tileBlocked(world, px, py) {
-  const tile = tileAt(world, px, py);
-  return tile === TILE_KINDS.WATER || tile === TILE_KINDS.ROCK;
-}
-
-export function isBlocked(world, x, y, r = 0) {
-  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(r)) {
-    return true;
-  }
-  const radius = Math.max(0, r);
-  if (x - radius < 24 || y - radius < 24) {
-    return true;
-  }
-  if (x + radius > WORLD_W - 24 || y + radius > WORLD_H - 24) {
-    return true;
-  }
-
-  const minCol = Math.max(0, Math.floor((x - radius) / TILE));
-  const maxCol = Math.min(world.cols - 1, Math.floor((x + radius) / TILE));
-  const minRow = Math.max(0, Math.floor((y - radius) / TILE));
-  const maxRow = Math.min(world.rows - 1, Math.floor((y + radius) / TILE));
-
-  for (let row = minRow; row <= maxRow; row += 1) {
-    for (let col = minCol; col <= maxCol; col += 1) {
-      const tile = world.tiles[row * world.cols + col];
-      if (tile !== TILE_KINDS.WATER && tile !== TILE_KINDS.ROCK) {
-        continue;
-      }
-      const nearestX = clamp(x, col * TILE, (col + 1) * TILE);
-      const nearestY = clamp(y, row * TILE, (row + 1) * TILE);
-      if (distanceSquared(x, y, nearestX, nearestY) <= radius ** 2) {
-        return true;
-      }
-    }
-  }
-
-  return world.structures.some((structure) => distanceSquared(
-    x, y, structure.x, structure.y,
-  ) <= (radius + STRUCTURE_RADIUS) ** 2);
-}
-
-export function nearestNode(world, x, y, maxDist = Infinity) {
-  let nearest = null;
-  let bestDistance = maxDist * maxDist;
-  if (maxDist < 0 || Number.isNaN(maxDist)) {
-    return null;
-  }
-
-  for (const node of world.nodes) {
-    if (!node.alive) {
-      continue;
-    }
-    const distance = distanceSquared(x, y, node.x, node.y);
-    if (distance <= bestDistance && (nearest === null || distance < bestDistance)) {
-      nearest = node;
-      bestDistance = distance;
-    }
-  }
-  return nearest;
-}
-
-export function damageNode(world, node, dmg) {
-  if (!node || !node.alive || !Number.isFinite(dmg) || dmg <= 0) {
-    return { yielded: null };
-  }
-  const rule = NODE_RULES[node.kind];
-  if (!rule) {
-    return { yielded: null };
-  }
-
-  node.hp = Math.max(0, node.hp - dmg);
-  if (node.hp > 0) {
-    return { yielded: null };
-  }
-
-  node.alive = false;
-  node.respawnT = NODE_RESPAWN_S;
-  world.stats.gathered[rule.yielded] += rule.amount;
-  let bonus = null;
-  if (node.kind === 'boulder' && world.rng() < 0.35) {
-    world.stats.gathered.flint += 1;
-    bonus = { yielded: 'flint', amount: 1 };
-  }
-  updateObjectives(world);
-  return { yielded: rule.yielded, amount: rule.amount, bonus };
-}
-
-export function addStructure(world, kind, x, y) {
-  if (kind !== 'campfire' && kind !== 'shelter') {
-    return null;
-  }
-  if (isBlocked(world, x, y, STRUCTURE_RADIUS)) {
-    return null;
-  }
-  const overlaps = world.structures.some((structure) => distanceSquared(
-    x, y, structure.x, structure.y,
-  ) < STRUCTURE_DISTANCE ** 2);
-  if (overlaps) {
-    return null;
-  }
-
-  const id = world.structures.reduce((max, structure) => Math.max(max, structure.id), 0) + 1;
-  const structure = {
-    id,
-    kind,
-    x,
-    y,
-    hp: 100,
-    lit: kind === 'campfire',
-    fuel: kind === 'campfire' ? 100 : 0,
-  };
-  world.structures.push(structure);
-  world.stats.built += 1;
-  updateObjectives(world);
-  return structure;
-}
-
-export function nearestStructure(world, kind, x, y, maxDist = Infinity) {
-  let nearest = null;
-  let bestDistance = maxDist * maxDist;
-  if (maxDist < 0 || Number.isNaN(maxDist)) {
-    return null;
-  }
-
-  for (const structure of world.structures) {
-    if (structure.kind !== kind) {
-      continue;
-    }
-    const distance = distanceSquared(x, y, structure.x, structure.y);
-    if (distance <= bestDistance && (nearest === null || distance < bestDistance)) {
-      nearest = structure;
-      bestDistance = distance;
-    }
-  }
-  return nearest;
-}
-
-export function addLog(world, text) {
-  world.log.push({ day: world.day, clock: clockString(world), text: String(text) });
-  if (world.log.length > 40) {
-    world.log.splice(0, world.log.length - 40);
-  }
-}
-
-export function addBanner(world, text, sub = '') {
-  world.banners.push({ text: String(text), sub: String(sub), t: 0, dur: 4 });
-}
-
-export function phaseOf(t) {
-  if (t < NIGHT_START) {
-    return 'day';
-  }
-  if (t < DUSK_END) {
-    return 'dusk';
-  }
-  if (t < NIGHT_END) {
-    return 'night';
-  }
-  return 'dawn';
-}
-
-export function clockString(world) {
-  const rawMinutes = Math.floor(world.timeOfDay * 1440) + 360;
-  const minutes = ((rawMinutes % 1440) + 1440) % 1440;
-  const hours = String(Math.floor(minutes / 60)).padStart(2, '0');
-  const remainder = String(minutes % 60).padStart(2, '0');
-  return `${hours}:${remainder}`;
+// Day phases over timeOfDay (0 = 06:00, 1 = next 06:00).
+export function phaseOf(world) {
+  const t = world.timeOfDay;
+  if (t < 0.08) return 'dawn';
+  if (t < 0.62) return 'day';
+  if (t < 0.75) return 'dusk';
+  return 'night';
 }
 
 export function isNight(world) {
-  // The configured hostile night window includes dusk.
-  return world.timeOfDay >= NIGHT_START && world.timeOfDay < NIGHT_END;
+  return phaseOf(world) === 'night';
 }
 
-export function lightLevel(world) {
-  const t = clamp(world.timeOfDay, 0, 1);
-  let light = 1;
+// Clock: 06:00 at timeOfDay 0, 24 game-hours per 120 real seconds.
+export function clockString(world) {
+  const minutes = Math.floor(360 + world.timeOfDay * 1440);
+  const hh = Math.floor(minutes / 60) % 24;
+  const mm = minutes % 60;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
 
-  if (t >= NIGHT_START && t < DUSK_END) {
-    light = 1 - 0.65 * smoothStep((t - NIGHT_START) / (DUSK_END - NIGHT_START));
-  } else if (t >= DUSK_END && t < NIGHT_END) {
-    light = 0.35;
-  } else if (t >= NIGHT_END) {
-    const dawnProgress = NIGHT_END < 1 ? (t - NIGHT_END) / (1 - NIGHT_END) : 1;
-    light = 0.35 + 0.65 * smoothStep(dawnProgress);
+export function addLog(world, text) {
+  world.log.push({ day: world.day, clock: clockString(world), text });
+  if (world.log.length > 40) world.log.shift();
+}
+
+export function addBanner(world, title, sub) {
+  world.banners = [{ title, sub, t: 0 }];
+}
+
+export function createWorld(seed) {
+  const rng = createRng(seed);
+  const cols = WORLD_COLS;
+  const rows = WORLD_ROWS;
+  const tiles = new Uint8Array(cols * rows);
+  for (let i = 0; i < tiles.length; i++) {
+    const r = rng();
+    tiles[i] = r < 0.55 ? 0 : r < 0.8 ? 1 : r < 0.92 ? 2 : 3;
+  }
+  // The deepwood: bottom-right quadrant grows darker, denser grass.
+  for (let ty = 19; ty < rows; ty++) {
+    for (let tx = 28; tx < cols; tx++) {
+      if (rng() < 0.85) tiles[ty * cols + tx] = 2;
+    }
+  }
+  // Camp clearing: 7x7 tiles of packed earth (tile 4) around the centre.
+  const ccx = Math.floor(cols / 2);
+  const ccy = Math.floor(rows / 2);
+  for (let y = ccy - 3; y <= ccy + 3; y++) {
+    for (let x = ccx - 3; x <= ccx + 3; x++) {
+      if (x >= 0 && y >= 0 && x < cols && y < rows) tiles[y * cols + x] = 4;
+    }
+  }
+  const camp = { x: (ccx + 0.5) * TILE, y: (ccy + 0.5) * TILE };
+  const width = cols * TILE;
+  const height = rows * TILE;
+
+  // Scatter the 98 gather nodes: pines, boulders, berry bushes, flax.
+  const nodes = [];
+  let id = 0;
+  for (const kind of ['pine', 'boulder', 'berry', 'flax']) {
+    for (let n = 0; n < NODE_MIX[kind]; n++) {
+      let x = 0;
+      let y = 0;
+      let placed = false;
+      for (let attempt = 0; attempt < 500 && !placed; attempt++) {
+        x = 70 + rng() * (width - 140);
+        y = 70 + rng() * (height - 140);
+        if (Math.hypot(x - camp.x, y - camp.y) < 260) continue;
+        let ok = true;
+        for (const other of nodes) {
+          if (Math.hypot(x - other.x, y - other.y) < 64) { ok = false; break; }
+        }
+        if (ok) placed = true;
+      }
+      if (!placed) {
+        // Fallback: keep the exact node count even in a crowded corner.
+        x = 70 + rng() * (width - 140);
+        y = 70 + rng() * (height - 140);
+      }
+      nodes.push({
+        id: id++, kind, x, y,
+        hp: NODE_MAX_HP[kind], maxHp: NODE_MAX_HP[kind],
+        alive: true, regrow: 0, phase: rng() * Math.PI * 2,
+      });
+    }
   }
 
-  if (world.weather === 'fog') {
-    light -= 0.1;
-  } else if (world.weather === 'rain') {
-    light -= 0.05;
-  }
-  return clamp(light, 0, 1);
-}
-
-function rollWeather(world) {
-  const roll = world.rng();
-  world.weather = roll < 0.55 ? 'clear' : roll < 0.8 ? 'rain' : 'fog';
-  world.weatherT = rngRange(world.rng, 25, 50);
-}
-
-function updateObjectives(world) {
-  const stats = world.stats;
-  const total = RESOURCE_NAMES.reduce((sum, name) => sum + stats.gathered[name], 0);
-  const counts = {
-    'gather-wood': stats.gathered.wood,
-    'build-fire': stats.built,
-    'craft-axe': stats.crafted,
-    'survive-night': stats.nightsSurvived,
-    'gather-total': total,
-    'survive-seven': stats.nightsSurvived,
+  const world = {
+    seed, rng, cols, rows, tile: TILE, width, height,
+    tiles, camp, nodes,
+    structures: [], creatures: [], drops: [],
+    player: null,
+    day: 1, timeOfDay: 0, time: 0, phase: 'dawn',
+    weather: 'clear', weatherT: 35,
+    over: false, won: false, lost: false, screen: 'title', paused: false,
+    stats: {
+      gathered: { wood: 0, stone: 0, berry: 0, fiber: 0 },
+      crafted: 0, built: 0, kills: 0, nightsSurvived: 0, eaten: 0, damageTaken: 0,
+    },
+    log: [], banners: [],
+    lastPackDay: 0, foxT: 40,
   };
-
-  for (const objective of world.objectives) {
-    objective.have = counts[objective.id] ?? 0;
-    objective.done = objective.have >= objective.need;
-  }
+  addLog(world, 'Rin wakes in the Ashenwood Vale');
+  return world;
 }
 
-function updateTimers(world, dt) {
+export function nearestNode(world, x, y, kind) {
+  let best = null;
+  let bestD = Infinity;
   for (const node of world.nodes) {
-    if (node.alive) {
-      continue;
-    }
-    node.respawnT = Math.max(0, (node.respawnT ?? NODE_RESPAWN_S) - dt);
-    if (node.respawnT <= EPSILON) {
-      node.respawnT = 0;
-      node.hp = node.maxHp;
-      node.alive = true;
-    }
+    if (!node.alive) continue;
+    if (kind && node.kind !== kind) continue;
+    const d = (node.x - x) * (node.x - x) + (node.y - y) * (node.y - y);
+    if (d < bestD) { bestD = d; best = node; }
   }
-
-  for (const structure of world.structures) {
-    if (structure.kind !== 'campfire' || !structure.lit) {
-      continue;
-    }
-    structure.fuel = Math.max(0, structure.fuel - dt * (100 / 240));
-    if (structure.fuel <= EPSILON) {
-      structure.fuel = 0;
-      structure.lit = false;
-      addLog(world, 'The warden fire dies');
-    }
-  }
-
-  for (const banner of world.banners) {
-    banner.t += dt;
-  }
-  world.banners = world.banners.filter((banner) => banner.t <= banner.dur);
-
-  for (const floater of world.floaters) {
-    floater.t += dt;
-    floater.y -= 22 * dt;
-  }
-  world.floaters = world.floaters.filter((floater) => floater.t <= 1.1);
+  return best;
 }
 
-function nextPhaseTime(t) {
-  if (t < NIGHT_START) {
-    return NIGHT_START;
+// Damage a node by one gather hit. Returns true when the node is felled.
+export function damageNode(world, node, amount) {
+  if (!node.alive) return false;
+  node.hp -= amount;
+  if (node.hp <= 0) {
+    node.hp = 0;
+    node.alive = false;
+    node.regrow = REGROW_SECONDS;
+    return true;
   }
-  if (t < DUSK_END) {
-    return DUSK_END;
-  }
-  if (t < NIGHT_END) {
-    return NIGHT_END;
-  }
-  return 1;
+  return false;
 }
 
-function startNextDay(world) {
-  world.day += 1;
-  world.timeOfDay = 0;
-  world.phase = phaseOf(0);
-  world.stats.nightsSurvived += 1;
-  rollWeather(world);
-  addLog(world, `Dawn of day ${world.day}`);
+export function addStructure(world, kind, x, y) {
+  const s = {
+    kind, x, y,
+    fuel: kind === 'campfire' ? 100 : 0,
+    lit: kind === 'campfire',
+  };
+  world.structures.push(s);
+  return s;
 }
 
-function checkVictory(world) {
-  // Surviving 7 nights means reaching the dawn of day 8: the day counter
-  // increments exactly as the seventh night ends, so day > WIN_DAYS is the win.
-  if (!world.over && world.day > WIN_DAYS) {
-    world.won = true;
-    world.over = true;
-    addBanner(world, 'You survived', `${WIN_DAYS} nights in the wilds.`);
+export function nearestLitFire(world, x, y, maxR = Infinity) {
+  let best = null;
+  let bestD = maxR;
+  for (const s of world.structures) {
+    if (s.kind !== 'campfire' || !s.lit) continue;
+    const d = Math.hypot(s.x - x, s.y - y);
+    if (d < bestD) { bestD = d; best = s; }
   }
+  return best ? { s: best, d: bestD } : null;
+}
+
+export function nearestUnlitFire(world, x, y, maxR = Infinity) {
+  let best = null;
+  let bestD = maxR;
+  for (const s of world.structures) {
+    if (s.kind !== 'campfire' || s.lit) continue;
+    const d = Math.hypot(s.x - x, s.y - y);
+    if (d < bestD) { bestD = d; best = s; }
+  }
+  return best ? { s: best, d: bestD } : null;
+}
+
+// Threat ladder 0 CALM / 1 WARY / 2 HUNTED / 3 BESIEGED, from the wolves'
+// states and distances to the player.
+export function threatLevel(world) {
+  const p = world.player;
+  if (!p) return 0;
+  let level = 0;
+  let huntingClose = 0;
+  for (const c of world.creatures) {
+    const d = Math.hypot(c.x - p.x, c.y - p.y);
+    if (c.kind === 'wolf') {
+      if (c.state === 'hunt' && d < 400) huntingClose++;
+      if (c.state === 'hunt' && d < 150) level = Math.max(level, 3);
+      else if (d < 650) level = Math.max(level, 2);
+      else level = Math.max(level, 1);
+    } else if (d < 650) {
+      level = Math.max(level, 1);
+    }
+  }
+  if (huntingClose >= 2) level = 3;
+  return level;
+}
+
+export function objectives(world) {
+  const s = world.stats;
+  const hasFire = world.structures.some((st) => st.kind === 'campfire');
+  const hasShelter = world.structures.some((st) => st.kind === 'shelter');
+  return [
+    { text: 'Gather 10 wood', done: s.gathered.wood >= 10, progress: Math.min(s.gathered.wood, 10), target: 10, journal: false },
+    { text: 'Build a warden fire before night 1', done: hasFire, progress: hasFire ? 1 : 0, target: 1, journal: false },
+    { text: 'Craft any tool', done: s.crafted >= 1, progress: Math.min(s.crafted, 1), target: 1, journal: false },
+    { text: 'Survive night 1', done: s.nightsSurvived >= 1, progress: Math.min(s.nightsSurvived, 1), target: 1, journal: false },
+    { text: 'Raise a bough shelter', done: hasShelter, progress: hasShelter ? 1 : 0, target: 1, journal: true },
+    { text: 'Survive 7 nights', done: s.nightsSurvived >= TOTAL_NIGHTS, progress: Math.min(s.nightsSurvived, TOTAL_NIGHTS), target: TOTAL_NIGHTS, journal: true },
+  ];
 }
 
 export function updateWorld(world, dt) {
-  if (!Number.isFinite(dt) || dt < 0) {
-    return;
+  if (world.over) return;
+  world.time += dt;
+
+  // Clock advance; a new day begins at 06:00, when the night just ended.
+  world.timeOfDay += dt / DAY_SECONDS;
+  if (world.timeOfDay >= 1) {
+    world.timeOfDay -= 1;
+    world.day += 1;
+    world.stats.nightsSurvived += 1;
+    addLog(world, `Dawn of day ${world.day} — one more night behind`);
+    if (world.day > TOTAL_NIGHTS && world.stats.nightsSurvived >= TOTAL_NIGHTS) {
+      world.won = true;
+      world.over = true;
+      world.screen = 'win';
+      addBanner(world, 'SEVEN NIGHTS SURVIVED', 'The vale lets Rin go. The fire will remember.');
+      addLog(world, 'Seven nights survived');
+      world.phase = phaseOf(world);
+      return;
+    }
+  }
+  world.phase = phaseOf(world);
+
+  // Weather drifts every half-minute or so.
+  world.weatherT -= dt;
+  if (world.weatherT <= 0) {
+    const r = world.rng();
+    const next = r < 0.6 ? 'clear' : r < 0.85 ? 'rain' : 'fog';
+    if (next !== world.weather) {
+      world.weather = next;
+      if (next === 'rain') addLog(world, 'Rain soaks the vale');
+      if (next === 'fog') addLog(world, 'Fog rolls between the pines');
+      if (next === 'clear') addLog(world, 'The sky clears over the vale');
+    }
+    world.weatherT = 30 + world.rng() * 40;
   }
 
-  world.elapsed += dt;
-  world.phase = phaseOf(world.timeOfDay);
-  updateObjectives(world);
-  checkVictory(world);
-  let remaining = dt;
-
-  // Split at phase, day, and weather boundaries so long frames keep every event.
-  while (remaining > 0) {
-    if (world.timeOfDay >= 1) {
-      startNextDay(world);
-    }
-    if (world.weatherT <= EPSILON) {
-      rollWeather(world);
-    }
-
-    const wasNight = isNight(world);
-    const boundary = nextPhaseTime(world.timeOfDay);
-    const untilBoundary = (boundary - world.timeOfDay) * DAY_LENGTH_S;
-    const step = Math.min(remaining, untilBoundary, world.weatherT);
-
-    world.timeOfDay = step === untilBoundary
-      ? boundary
-      : Math.min(boundary, world.timeOfDay + step / DAY_LENGTH_S);
-    world.weatherT -= step;
-    remaining = Math.max(0, remaining - step);
-
-    if (world.timeOfDay >= 1) {
-      startNextDay(world);
-    }
-    world.phase = phaseOf(world.timeOfDay);
-    updateTimers(world, step);
-
-    if (!wasNight && isNight(world)) {
-      addLog(world, `Night ${world.day} falls`);
-    }
-    if (world.weatherT <= EPSILON) {
-      rollWeather(world);
-    }
-
-    updateObjectives(world);
-    checkVictory(world);
-  }
-}
-
-export function threatLevel(world) {
-  let wolves = 0;
-  let foxPresent = false;
-
-  for (const creature of world.creatures) {
-    if (creature.hp <= 0 || creature.alive === false || creature.state === 'dead') {
-      continue;
-    }
-    if (creature.type === 'alpha') {
-      return 3;
-    }
-    if (creature.type === 'wolf') {
-      wolves += 1;
-    } else if (creature.type === 'fox') {
-      foxPresent = true;
+  // Felled nodes regrow after 45 seconds.
+  for (const node of world.nodes) {
+    if (!node.alive) {
+      node.regrow -= dt;
+      if (node.regrow <= 0) {
+        node.alive = true;
+        node.hp = node.maxHp;
+      }
     }
   }
 
-  if (wolves >= 3) {
-    return 3;
+  // Campfires burn fuel; a spent fire goes dark until relit.
+  for (const s of world.structures) {
+    if (s.kind === 'campfire' && s.lit) {
+      s.fuel -= dt * (world.weather === 'rain' ? 0.9 : 0.55);
+      if (s.fuel <= 0) {
+        s.fuel = 0;
+        s.lit = false;
+        addLog(world, 'The warden fire burns out');
+        addBanner(world, 'THE FIRE IS OUT', 'Flint and wood will wake it again');
+      }
+    }
   }
-  if (wolves > 0) {
-    return 2;
+
+  // Drops fade after a minute and a half.
+  for (let i = world.drops.length - 1; i >= 0; i--) {
+    world.drops[i].t += dt;
+    if (world.drops[i].t > 90) world.drops.splice(i, 1);
   }
-  return foxPresent ? 1 : 0;
+
+  // Banners fade after a few seconds.
+  for (let i = world.banners.length - 1; i >= 0; i--) {
+    world.banners[i].t += dt;
+    if (world.banners[i].t > 7) world.banners.splice(i, 1);
+  }
+
+  world.foxT -= dt;
 }

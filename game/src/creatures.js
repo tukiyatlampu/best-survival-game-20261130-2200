@@ -1,418 +1,218 @@
-import { WORLD_W, WORLD_H, CREATURE_TYPES } from "./config.js";
-import { isBlocked, tileBlocked, isNight, addBanner, addLog } from "./world.js";
-import { damagePlayer } from "./player.js";
-import { sfx } from "./audio.js";
+// EMBERVALE — creatures: grey wolves that hunt in night packs, and the
+// ember fox that steals food by day. Fresh rewrite from the design spec.
 
-const TAU = Math.PI * 2;
-const NAMES = { wolf: "GREY WOLF", alpha: "ALPHA WOLF", fox: "EMBER FOX" };
-const STATES = {
-  prowl: "PROWLING",
-  stalk: "STALKING",
-  hunt: "HUNTING",
-  attack: "ATTACKING",
-  sneak: "SNEAKING",
-  flee: "FLEEING",
-};
-const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
+import { isNight, phaseOf, clockString, addLog, nearestLitFire, nearestNode } from './world.js';
+import { FIRE_LIGHT_RADIUS } from './config.js';
 
-function litFire(structure) {
-  return structure.kind === "campfire" && structure.lit
-    && (structure.fuel === undefined || structure.fuel > 0);
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
 }
 
-function moveBody(world, body, dx, dy, allowExit = false) {
-  const oldX = body.x;
-  const oldY = body.y;
-  const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / (body.r * 0.5)));
-  const passable = (x, y) => (
-    (allowExit && (x < body.r || y < body.r
-      || x > WORLD_W - body.r || y > WORLD_H - body.r))
-    || !isBlocked(world, x, y, body.r)
-  );
-  for (let i = 0; i < steps; i++) {
-    let x = body.x + dx / steps;
-    if (!allowExit) {
-      x = clamp(x, body.r, WORLD_W - body.r);
-    }
-    if (passable(x, body.y)) {
-      body.x = x;
-    }
-    let y = body.y + dy / steps;
-    if (!allowExit) {
-      y = clamp(y, body.r, WORLD_H - body.r);
-    }
-    if (passable(body.x, y)) {
-      body.y = y;
-    }
-  }
-  return Math.hypot(body.x - oldX, body.y - oldY);
-}
-
-function advance(world, c, x, y, speed, dt, allowExit = false) {
-  const dx = x - c.x;
-  const dy = y - c.y;
-  const distance = Math.hypot(dx, dy);
-  if (distance < 0.001) {
-    return;
-  }
-  const step = Math.min(distance, speed * dt);
-  const moved = moveBody(world, c, dx / distance * step, dy / distance * step, allowExit);
-  if (step > 0 && moved < step * 0.1) {
-    const side = Math.sin(c.wanderA) >= 0 ? 1 : -1;
-    moveBody(world, c, -dy / distance * step * side, dx / distance * step * side, allowExit);
-  }
-}
-
-function wander(world, c, dt) {
-  c.wanderT -= dt;
-  if (c.wanderT <= 0) {
-    c.wanderT = 1.5 + world.rng() * 3;
-    c.wanderA += (world.rng() - 0.5) * Math.PI;
-  }
-  if (c.x < 50 || c.y < 50 || c.x > WORLD_W - 50 || c.y > WORLD_H - 50) {
-    c.wanderA = Math.atan2(WORLD_H / 2 - c.y, WORLD_W / 2 - c.x);
-  }
-  c.target = { x: c.x + Math.cos(c.wanderA) * 80, y: c.y + Math.sin(c.wanderA) * 80 };
-  advance(world, c, c.target.x, c.target.y, c.speed * (c.type === "fox" ? 0.5 : 0.35), dt);
-}
-
-export function createCreature(world, type, x, y) {
-  const definition = CREATURE_TYPES[type] || {};
-  const hp = definition.hp ?? (type === "alpha" ? 70 : type === "fox" ? 12 : 30);
-  world._creatureId = (world._creatureId || 0) + 1;
-  return {
-    id: world._creatureId,
-    type,
-    x,
-    y,
-    r: type === "alpha" ? 20 : 14,
-    hp,
-    maxHp: hp,
-    speed: definition.speed ?? (type === "alpha" ? 150 : type === "fox" ? 190 : 120),
-    dmg: definition.dmg ?? (type === "alpha" ? 16 : type === "fox" ? 3 : 8),
-    state: "prowl",
-    target: null,
-    attackT: 0,
-    howlT: 0,
-    wanderA: world.rng() * TAU,
-    wanderT: 0,
-    flashT: 0,
-    dead: false,
+export function createCreature(world, kind, x, y) {
+  const rng = world.rng ?? Math.random;
+  const base = {
+    kind, x, y,
+    stateT: 0, attackCd: 0, alpha: false, dir: 1,
+    legPhase: rng() * Math.PI * 2,
+    tx: x, ty: y, wanderT: 0,
   };
-}
-
-function spawnPosition(world, minDistance, maxDistance, radius) {
-  for (let attempt = 0; attempt < 96; attempt++) {
-    const angle = world.rng() * TAU;
-    const distance = minDistance + world.rng() * (maxDistance - minDistance);
-    const x = world.player.x + Math.cos(angle) * distance;
-    const y = world.player.y + Math.sin(angle) * distance;
-    if (x < radius || y < radius || x > WORLD_W - radius || y > WORLD_H - radius) {
-      continue;
-    }
-    if (tileBlocked(world, x, y) || isBlocked(world, x, y, radius)) {
-      continue;
-    }
-    if (!world.creatures.some((c) => !c.dead && Math.hypot(c.x - x, c.y - y) < 48)) {
-      return { x, y };
-    }
+  if (kind === 'wolf') {
+    return { ...base, hp: 60, maxHp: 60, speed: 78, state: 'stalk' };
   }
-  return null;
+  if (kind === 'fox') {
+    return { ...base, hp: 25, maxHp: 25, speed: 112, state: 'prowl' };
+  }
+  return { ...base, hp: 40, maxHp: 40, speed: 70, state: 'prowl' };
 }
 
+// A night pack: 2–5 wolves circling in from the dark, an alpha from night 3.
 export function spawnNightPack(world) {
-  if (world.over || !isNight(world) || world._packSpawnedDay === world.day) {
-    return 0;
-  }
-  world._packSpawnedDay = world.day;
-  const count = Math.min(5, 2 + Math.floor(world.day / 2));
+  if (!isNight(world)) return 0;
+  const p = world.player;
+  if (!p) return 0;
+  const rng = world.rng;
+  const n = 2 + Math.floor(rng() * 4);
   let spawned = 0;
-  for (let i = 0; i < count; i++) {
-    const type = world.day >= 3 && i === 0 ? "alpha" : "wolf";
-    const position = spawnPosition(world, 550, 800, type === "alpha" ? 20 : 14);
-    if (position) {
-      world.creatures.push(createCreature(world, type, position.x, position.y));
-      spawned++;
+  for (let i = 0; i < n; i++) {
+    const a = rng() * Math.PI * 2;
+    const d = 480 + rng() * 140;
+    const x = clamp(p.x + Math.cos(a) * d, 40, world.width - 40);
+    const y = clamp(p.y + Math.sin(a) * d, 40, world.height - 40);
+    const c = createCreature(world, 'wolf', x, y);
+    if (world.day >= 3 && i === 0) {
+      c.alpha = true;
+      c.hp = 90;
+      c.maxHp = 90;
+      c.speed = 88;
     }
+    world.creatures.push(c);
+    spawned++;
   }
-  if (spawned > 0) {
-    sfx.howl();
-    addBanner(world, "WOLVES IN THE TREES", "Something is circling the firelight");
-    addLog(world, "Wolves are circling beyond the firelight.");
-  }
+  addLog(world, 'Night falls — the pack comes');
   return spawned;
 }
 
-export function spawnFox(world) {
-  if (world.over || isNight(world)
-    || world.creatures.some((c) => c.type === "fox" && !c.dead && c.hp > 0)) {
-    return null;
-  }
-  const position = spawnPosition(world, 500, 500, 14);
-  if (!position) {
-    return null;
-  }
-  const fox = createCreature(world, "fox", position.x, position.y);
-  world.creatures.push(fox);
-  return fox;
-}
+function updateWolf(world, c, p, dt, dist, ux, uy) {
+  const daylight = phaseOf(world) === 'dawn' || phaseOf(world) === 'day';
+  // Wolves flee at dawn, and a badly wounded wolf breaks off.
+  if (daylight && c.state !== 'flee') { c.state = 'flee'; c.stateT = 0; }
+  if (c.hp < c.maxHp * 0.25 && c.state !== 'flee') { c.state = 'flee'; c.stateT = 0; }
 
-function removeCreature(world, c) {
-  const index = world.creatures.indexOf(c);
-  if (index !== -1) {
-    world.creatures.splice(index, 1);
-  }
-}
-
-function resolveDeath(world, c) {
-  if (!c._deathHandled) {
-    c._deathHandled = true;
-    c.dead = true;
-    c.hp = 0;
-    world.drops = world.drops || [];
-    world.drops.push(
-      { kind: "meat", x: c.x - 7, y: c.y + 4, n: 1 + Math.floor(world.rng() * 2) },
-      { kind: "pelt", x: c.x + 7, y: c.y - 4, n: 1 },
-    );
-    world.stats.kills++;
-    addLog(world, `${NAMES[c.type] || c.type} has fallen.`);
-  }
-  removeCreature(world, c);
-}
-
-export function damageCreature(world, c, dmg, kx = 0, ky = 0) {
-  if (!c || c.dead || !Number.isFinite(dmg) || dmg <= 0) {
-    return 0;
-  }
-  const dealt = Math.min(Math.max(0, c.hp), dmg);
-  c.hp = Math.max(0, c.hp - dmg);
-  c.flashT = 0.15;
-  moveBody(world, c, Number.isFinite(kx) ? kx : 0, Number.isFinite(ky) ? ky : 0);
-  world.floaters = world.floaters || [];
-  world.floaters.push({ x: c.x, y: c.y - c.r, text: `-${Math.round(dealt)}`, t: 0, color: "#f3a39a" });
-  if (c.type === "fox") {
-    c._fleeing = true;
-    c.state = "flee";
-    c.target = null;
-  }
-  if (c.hp <= 0) {
-    resolveDeath(world, c);
-  }
-  return dealt;
-}
-
-export function nearestCreature(world, x, y, maxDist = Infinity) {
-  let nearest = null;
-  let distance = maxDist;
-  for (const c of world.creatures) {
-    if (!c.dead && c.hp > 0) {
-      const d = Math.hypot(c.x - x, c.y - y);
-      if (d <= distance && (!nearest || d < distance)) {
-        nearest = c;
-        distance = d;
-      }
-    }
-  }
-  return nearest;
-}
-
-function fleeWolf(world, c, dt, dawn) {
-  c.state = "flee";
-  c._fleeT = (c._fleeT || 0) + dt;
-  const angle = Math.atan2(c.y - world.player.y, c.x - world.player.x);
-  c.target = { x: c.x + Math.cos(angle) * 1200, y: c.y + Math.sin(angle) * 1200 };
-  advance(world, c, c.target.x, c.target.y, c.speed * 1.15, dt, true);
-  const outside = c.x < -c.r || c.y < -c.r || c.x > WORLD_W + c.r || c.y > WORLD_H + c.r;
-  if (outside || Math.hypot(c.x - world.player.x, c.y - world.player.y) > 1000 || c._fleeT >= 20) {
-    removeCreature(world, c);
-    world.stats.wolvesDrivenOff++;
-    if (dawn && world._packGoneLogDay !== world.day) {
-      world._packGoneLogDay = world.day;
-      addLog(world, "The pack melts back into the trees");
-    }
-  }
-}
-
-function foxExit(c) {
-  const exits = [
-    { x: -c.r * 2, y: c.y },
-    { x: WORLD_W + c.r * 2, y: c.y },
-    { x: c.x, y: -c.r * 2 },
-    { x: c.x, y: WORLD_H + c.r * 2 },
-  ];
-  return exits.reduce((best, point) => (
-    Math.hypot(point.x - c.x, point.y - c.y)
-      < Math.hypot(best.x - c.x, best.y - c.y) ? point : best
-  ));
-}
-
-function updateFox(world, c, dt) {
-  const player = world.player;
-  const dx = c.x - player.x;
-  const dy = c.y - player.y;
-  const distance = Math.hypot(dx, dy);
-  const lookingAtFox = (dx * player.facing.x + dy * player.facing.y) / (distance || 1) > 0.35;
-  const chased = distance < 120 && (player.attackT > 0 || (player.moving && lookingAtFox));
-  if (chased && !c._fleeing) {
-    c._fleeing = true;
-    c.target = null;
-  }
-  if (c._fleeing) {
-    c.state = "flee";
-    c._fleeT = (c._fleeT || 0) + dt;
-    c.target = c.target || foxExit(c);
-    advance(world, c, c.target.x, c.target.y, c.speed * 1.4, dt, true);
-    if (c.x < 0 || c.y < 0 || c.x > WORLD_W || c.y > WORLD_H || c._fleeT >= 20) {
-      removeCreature(world, c);
-    }
+  if (c.state === 'flee') {
+    c.x -= ux * 130 * dt;
+    c.y -= uy * 130 * dt;
     return;
   }
-  const food = player.inv.berry > 0 ? "berry" : player.inv.meat > 0 ? "meat" : null;
-  if (food && distance < 260) {
-    c.state = "sneak";
-    c.target = { x: player.x, y: player.y };
-    advance(world, c, player.x, player.y, c.speed * 0.55, dt);
-    if (Math.hypot(c.x - player.x, c.y - player.y) <= 30) {
-      player.inv[food]--;
-      c._fleeing = true;
-      c.target = null;
-      c.state = "flee";
-      addLog(world, "An ember fox snatched your food!");
-      sfx.pickup();
+
+  // Wolves will not cross a lit fire's glow: they pace the fireline.
+  if (c.state === 'hunt') {
+    const fire = nearestLitFire(world, c.x, c.y, 240);
+    if (fire) {
+      const fd = Math.hypot(c.x - fire.s.x, c.y - fire.s.y);
+      if (fd < FIRE_LIGHT_RADIUS) {
+        c.x += -uy * 42 * dt;
+        c.y += ux * 42 * dt;
+        const fd2 = Math.hypot(c.x - fire.s.x, c.y - fire.s.y) || 1;
+        if (fd2 < FIRE_LIGHT_RADIUS - 5) {
+          c.x = fire.s.x + ((c.x - fire.s.x) / fd2) * (FIRE_LIGHT_RADIUS - 5);
+          c.y = fire.s.y + ((c.y - fire.s.y) / fd2) * (FIRE_LIGHT_RADIUS - 5);
+        }
+        return;
+      }
     }
-  } else {
-    c.state = "prowl";
-    wander(world, c, dt);
   }
+
+  if (c.state === 'stalk') {
+    if (dist < 300 || p.hp < 60 || c.stateT > 6) {
+      c.state = 'hunt';
+      c.stateT = 0;
+    } else {
+      c.x += ux * 46 * dt;
+      c.y += uy * 46 * dt;
+    }
+  } else if (c.state === 'hunt') {
+    if (dist > 34) {
+      c.x += ux * c.speed * dt;
+      c.y += uy * c.speed * dt;
+    } else if (c.attackCd <= 0) {
+      c.attackCd = 1.1;
+      const dmg = c.alpha ? 12 : 8;
+      p.hp = Math.max(0, p.hp - dmg);
+      p.hurtT = 0.6;
+      world.stats.damageTaken += dmg;
+      addLog(world, `A wolf bites Rin — ${dmg} damage`);
+      if (p.hp <= 0) {
+        p.dead = true;
+        world.over = true;
+        world.lost = true;
+        world.screen = 'dead';
+      }
+    }
+  }
+  c.dir = ux >= 0 ? 1 : -1;
 }
 
-function updateWolf(world, c, fires, playerAtFire, night, dt) {
-  const player = world.player;
-  if (!night) {
-    c._dawnFlee = true;
-  }
-  if (c._dawnFlee || c.hp < c.maxHp * 0.25) {
-    fleeWolf(world, c, dt, Boolean(c._dawnFlee));
+function updateFox(world, c, p, dt, dist, ux, uy) {
+  if (c.state === 'steal') {
+    // Bolt with the stolen berry.
+    c.x -= ux * 130 * dt;
+    c.y -= uy * 130 * dt;
+    if (dist > 500) c.state = 'prowl';
     return;
   }
-  let fire = null;
-  let fireDistance = Infinity;
-  for (const candidate of fires) {
-    const distance = Math.hypot(candidate.x - c.x, candidate.y - c.y);
-    if (distance < fireDistance) {
-      fire = candidate;
-      fireDistance = distance;
+  // Wander between berry bushes; drift toward the player when it smells food.
+  c.wanderT -= dt;
+  if (c.wanderT <= 0) {
+    c.wanderT = 2 + Math.random() * 2;
+    const bush = nearestNode(world, c.x, c.y, 'berry');
+    if (bush && Math.hypot(bush.x - c.x, bush.y - c.y) < 500) {
+      c.tx = bush.x;
+      c.ty = bush.y;
+    } else {
+      c.tx = c.x + (Math.random() * 2 - 1) * 160;
+      c.ty = c.y + (Math.random() * 2 - 1) * 160;
     }
   }
-  if (fire && fireDistance < (c.type === "alpha" ? 90 : 170)) {
-    c.state = "prowl";
-    c._fleeT = 0;
-    const angle = fireDistance > 0.001 ? Math.atan2(c.y - fire.y, c.x - fire.x) : c.wanderA;
-    c.target = { x: c.x + Math.cos(angle) * 200, y: c.y + Math.sin(angle) * 200 };
-    advance(world, c, c.target.x, c.target.y, c.speed * 0.9, dt);
-    return;
+  const tdx = c.tx - c.x;
+  const tdy = c.ty - c.y;
+  const td = Math.hypot(tdx, tdy);
+  if (td > 12) {
+    c.x += (tdx / td) * 55 * dt;
+    c.y += (tdy / td) * 55 * dt;
   }
-  if (playerAtFire && c.type !== "alpha") {
-    fleeWolf(world, c, dt, false);
-    return;
-  }
-  c._fleeT = 0;
-  const distance = Math.hypot(player.x - c.x, player.y - c.y);
-  c.target = { x: player.x, y: player.y };
-  if (distance <= 26) {
-    c.state = "attack";
-    if (c.attackT <= 0) {
-      c.attackT = 1.1;
-      const angle = distance > 0.001 ? Math.atan2(player.y - c.y, player.x - c.x) : c.wanderA;
-      damagePlayer(world, player, c.dmg, "Torn down by wolves");
-      if (!player.dead) {
-        moveBody(world, player, Math.cos(angle) * 30, Math.sin(angle) * 30);
-      }
-    }
-  } else if (distance < 240 || player.hp < 40) {
-    c.state = "hunt";
-    advance(world, c, player.x, player.y, c.speed, dt);
-  } else if (night && distance < 650) {
-    c.state = "stalk";
-    advance(world, c, player.x, player.y, c.speed * 0.6, dt);
-  } else {
-    c.state = "prowl";
-    wander(world, c, dt);
-    if (c.howlT <= 0) {
-      c.howlT = 10 + world.rng() * 18;
-      if (world.rng() < 0.25) {
-        sfx.howl();
-      }
-    }
-  }
-}
-
-function separateCreatures(world) {
-  const creatures = world.creatures.filter((c) => !c.dead && c.hp > 0);
-  for (let i = 0; i < creatures.length; i++) {
-    for (let j = i + 1; j < creatures.length; j++) {
-      const a = creatures[i];
-      const b = creatures[j];
-      let dx = b.x - a.x;
-      let dy = b.y - a.y;
-      const distance = Math.hypot(dx, dy);
-      const minimum = Math.max(24, a.r + b.r);
-      if (distance >= minimum) {
-        continue;
-      }
-      if (distance < 0.001) {
-        const angle = world.rng() * TAU;
-        dx = Math.cos(angle);
-        dy = Math.sin(angle);
-      } else {
-        dx /= distance;
-        dy /= distance;
-      }
-      const push = (minimum - distance) * 0.5;
-      moveBody(world, a, -dx * push, -dy * push, a.state === "flee");
-      moveBody(world, b, dx * push, dy * push, b.state === "flee");
-    }
+  c.dir = tdx >= 0 ? 1 : -1;
+  if (dist < 70 && p.inv.berry > 0) {
+    p.inv.berry -= 1;
+    c.state = 'steal';
+    c.stateT = 0;
+    addLog(world, 'An ember fox steals a berry');
   }
 }
 
 export function updateCreatures(world, dt) {
-  if (world.over || world.player.dead || !Number.isFinite(dt) || dt < 0) {
-    return;
+  const p = world.player;
+  if (!p || world.over) return;
+  for (const c of world.creatures) {
+    c.stateT += dt;
+    c.attackCd = Math.max(0, c.attackCd - dt);
+    c.legPhase += dt * (c.state === 'hunt' ? 11 : 6);
+    const dx = p.x - c.x;
+    const dy = p.y - c.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const ux = dx / dist;
+    const uy = dy / dist;
+    if (c.kind === 'wolf') updateWolf(world, c, p, dt, dist, ux, uy);
+    else updateFox(world, c, p, dt, dist, ux, uy);
   }
-  world.drops = world.drops || [];
-  const night = isNight(world);
-  const fires = world.structures.filter(litFire);
-  const playerAtFire = fires.some((fire) => (
-    Math.hypot(fire.x - world.player.x, fire.y - world.player.y) < 150
-  ));
-  if (!night && !world.creatures.some((c) => c.type === "fox" && !c.dead && c.hp > 0)
-    && world.rng() < 1 - Math.exp(-dt / 45)) {
-    spawnFox(world);
-  }
-  for (const c of [...world.creatures]) {
-    if (c.dead || c.hp <= 0) {
-      resolveDeath(world, c);
-      continue;
-    }
-    c.attackT = Math.max(0, c.attackT - dt);
-    c.howlT = Math.max(0, c.howlT - dt);
-    c.flashT = Math.max(0, c.flashT - dt);
-    if (c.type === "fox") {
-      updateFox(world, c, dt);
-    } else {
-      updateWolf(world, c, fires, playerAtFire, night, dt);
-    }
-    if (world.over) {
-      return;
+  // Keep the pack from stacking on one point.
+  for (let i = 0; i < world.creatures.length; i++) {
+    for (let j = i + 1; j < world.creatures.length; j++) {
+      const a = world.creatures[i];
+      const b = world.creatures[j];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const d = Math.hypot(dx, dy);
+      if (d > 0.01 && d < 42) {
+        const push = (42 - d) / 2;
+        const nx = dx / d;
+        const ny = dy / d;
+        a.x -= nx * push;
+        a.y -= ny * push;
+        b.x += nx * push;
+        b.y += ny * push;
+      }
     }
   }
-  separateCreatures(world);
+  // A fled creature that runs far enough is gone.
+  world.creatures = world.creatures.filter((c) => {
+    if (c.state === 'flee' && Math.hypot(c.x - p.x, c.y - p.y) > 950) return false;
+    return true;
+  });
 }
 
-export function creatureLabel(c) {
-  const definition = CREATURE_TYPES[c.type] || {};
-  const name = String(definition.name || NAMES[c.type] || c.type).toUpperCase();
-  const state = STATES[c.state] || String(c.state).toUpperCase();
-  const percent = c.maxHp > 0 ? Math.round(clamp(c.hp / c.maxHp * 100, 0, 100)) : 0;
-  return `${name} — ${state} ${percent}%`;
+export function damageCreature(world, c, dmg, kx = 0, ky = 0) {
+  if (c.hp <= 0) return;
+  c.hp -= dmg;
+  c.x += kx;
+  c.y += ky;
+  if (c.hp > 0) {
+    // A wounded stalker commits to the hunt.
+    if (c.kind === 'wolf' && c.state === 'stalk') {
+      c.state = 'hunt';
+      c.stateT = 0;
+    }
+    return;
+  }
+  c.hp = 0;
+  const i = world.creatures.indexOf(c);
+  if (i >= 0) world.creatures.splice(i, 1);
+  if (c.kind === 'wolf') {
+    world.drops.push({ kind: 'meat', x: c.x - 8, y: c.y + 6, t: 0 });
+    world.drops.push({ kind: 'pelt', x: c.x + 10, y: c.y - 4, t: 0 });
+    addLog(world, 'A grey wolf falls');
+  } else {
+    world.drops.push({ kind: 'pelt', x: c.x, y: c.y, t: 0 });
+    addLog(world, 'The ember fox is driven off');
+  }
+  world.stats.kills += 1;
 }
