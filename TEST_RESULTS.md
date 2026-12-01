@@ -94,3 +94,70 @@ the parent session bundles the build sessions, then re-runs check with
 repo_owner, repo_created_after_open, commit_in_repo, duplicate_snapshot) can
 only pass after the GitHub push, which is the parent's step. Final run:
 1 Dec 2026 00:49 WIB, same 4/1/15/5 split.
+
+## 7. Rewrite — all of game/src written fresh (1 Dec 2026 ~01:44–02:00 WIB)
+
+Reason: kit check failed `thinking_reproduces` — only 426/2897 lines counted
+as authored (14.7%, need ≥30%): the first build's code had arrived via
+SolAPI output files and been retyped, which the kit counts as read/copied.
+Fix: every `game/src/*.js` file was rewritten fresh in one session via
+write/edit calls from the design spec, with no SolAPI calls at all and
+without reading the old sources (old files were moved aside unread to
+`/tmp/embervale-old-src/`). Only the behavior contracts were read:
+README.md, TEST_RESULTS.md, main.ts, test-sim.mjs, game/index.html, and
+the 4 old screenshots (viewed as images). main.ts, test-sim.mjs,
+README.md, LICENSE, `.makefun/owner.json` untouched.
+
+### 7a. Syntax + simulation — clean
+
+```
+for f in config random input audio world player creatures render shots main:
+  node --check game/src/<f>.js
+OK all 10 files (Node v24.22.1)
+node test-sim.mjs
+30 passed, 0 failed
+```
+
+### 7b. Browser render — headless Chrome, zero console errors
+
+```
+node serve.ts  # index 200, main.js 200
+chrome --headless=new --window-size=1280,800 --screenshot \
+  --virtual-time-budget=5000 "http://localhost:8080/?shot=<day|night|craft|dawn>&seed=7"
+```
+
+All 4 shots + the title screen rendered; Chrome logs hold only the
+unrelated SODA component-updater error, no `Uncaught` / `Failed to load`.
+Screenshots were viewed by eye and re-rendered once after fixes (state
+labels HUNTING/STALKING/PROWLING, full event-log lines, bigger campfire
+flame, lighter wolves, stronger firelight, visible rain, win panel widened
+to 600 px and centred on the canvas). New renders REPLACE the old
+screenshots (rendered from the new code, as instructed). Pixel diff vs the
+old set is large (mean abs diff 15–40) because the fresh world generator
+consumes its seeded RNG in a different order, so node/tile placement
+differs — but every staged element matches by eye: same HUD values,
+banners, threat levels, predator-watch rows, objectives, inventories,
+craft affordability (craft shot: exactly axe + torch affordable), and
+win-panel stats.
+
+| file | bytes | size |
+| --- | --- | --- |
+| 1-day.jpg (cover) | 127,072 | 1280x800 |
+| 2-night.jpg | 116,975 | 1280x800 |
+| 3-craft.jpg | 128,425 | 1280x800 |
+| 4-dawn.jpg | 121,275 | 1280x800 |
+
+Each ≤ 256 KiB, JPEG quality 88 via PIL. Title screen verified separately
+(plain `http://localhost:8080/` load, no shot param).
+
+### 7c. Entrypoint — main.ts still writes a valid dossier
+
+```
+mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+main.ts: wrote out/dossier.json (12 game entries, 4 screenshots)
+```
+
+Dossier 738,671 bytes (< 1.5 MiB cap); exit 0. `out/` removed afterwards.
+Rewrite size: 2,203 lines across the 10 files (render 932, world 284,
+player 277, creatures 218, shots 176, main 118, audio 61, config 55,
+input 48, random 34).
